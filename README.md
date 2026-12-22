@@ -21,6 +21,9 @@ If this project saves you time, [give it a star](https://github.com/swarnava-dut
 - Creates a print-ready PDF with questions, answer choices, correct answers, explanations, topics, and available images
 - Keeps each question and its answer together where possible
 - Resumes interrupted downloads instead of starting over
+- Saves a PDF, a self-contained HTML page, and a JSON file
+- Lets you save early, pause, or cancel with one key while it downloads
+- Shows every option on screen, so there is nothing to memorize
 - Reuses completed downloads for up to 10 days, then fetches fresh questions from the source
 - Shows live progress, speed, elapsed time, and ETA
 - Uses a gentle request rate of one request at a time
@@ -38,10 +41,12 @@ cd Certification-Exams-Dumps-FREE
 .\start.bat
 ```
 
-Enter an exam code when prompted. Your PDF will be saved to:
+Enter an exam code when prompted. Your files will be saved to:
 
 ```text
 output/<EXAM-CODE>/<EXAM-CODE>.pdf
+output/<EXAM-CODE>/<EXAM-CODE>.html
+output/<EXAM-CODE>/<EXAM-CODE>.json
 ```
 
 On the first run, `start.bat` checks for Node.js 20+ and Microsoft Edge or Google Chrome. If Node.js or a supported browser is missing, it uses `winget` to install what is needed.
@@ -76,10 +81,43 @@ Show the available options:
 
 | Option | Purpose |
 | --- | --- |
-| `EXAM-CODE` | Exam code to find and download |
+| `EXAM-CODE` | Download the exam, or continue where you paused |
+| `--save-now` | Make files from saved progress without looking for more questions |
+| `--refresh` | Start again from zero, replacing saved progress |
+| `--clear` | Delete saved progress for this exam |
+| `--clear-all` | Delete saved progress for every exam |
+| `--list` | List saved progress |
 | `--provider SLUG` or `-p SLUG` | Select a provider when a code is ambiguous |
-| `--refresh` | Ignore completed cached data and download again |
+| `--yes` or `-y` | Delete without asking |
 | `--help` or `-h` | Show command help |
+
+## Save early, pause, cancel, or delete
+
+**While it downloads**, press one key. You don't need Enter.
+
+| Key | What happens | Files made? | Progress kept? |
+| --- | --- | --- | --- |
+| `S` Save | Stops looking and makes your files from what you have. During the image step, skips the remaining images. | Yes | Yes |
+| `P` Pause | Stops so you can continue later. Good for a low battery or a site that keeps blocking you. `Ctrl+C` does the same. | No | Yes |
+| `C` Cancel | Asks first, then stops and deletes this exam's progress. | No | No |
+
+**When you enter a code that has saved progress**, the app shows what it found and asks what to do:
+
+| Choice | What happens |
+| --- | --- |
+| `Enter` | Continue, and look again for the missing questions |
+| `S` | Make files now from the saved questions, with no more searching |
+| `N` | Start a new download, replacing what is saved |
+| `D` | Delete the saved progress |
+| `B` | Go back |
+
+**In the main menu**, type a letter instead of an exam code: `L` lists saved progress, `D` deletes it for one exam or all of them, `H` shows help, and `Q` quits.
+
+**If a download fails**, the app tells you how many questions are safe, then lets you retry, save files from them, or stop and continue another time.
+
+**If some questions can't be found**, the app gives up on its own and makes your files anyway. Files with missing questions end in `-partial`, such as `AZ-305-partial.pdf`, and the cover shows how many are included.
+
+Deleting progress never deletes the files in `output/`.
 
 ## Manual setup
 
@@ -107,9 +145,9 @@ node app.mjs AZ-900
 2. Downloads the available question pages and images at a controlled rate.
 3. Saves progress under `.cache/` so an interrupted run can continue.
 4. Checks that every question has text and an answer before creating the PDF.
-5. Uses Edge or Chrome in headless mode to render the final A4 document.
+5. Writes the HTML and JSON, then uses Edge or Chrome in headless mode to render the A4 PDF.
 
-Only the finished PDF is placed under `output/`. Working files stay under `.cache/`, and both directories are ignored by Git.
+Only the finished PDF, HTML, JSON, and the images the JSON refers to are placed under `output/`. Working files stay under `.cache/`, and both directories are ignored by Git.
 
 Cached questions expire 10 days after they were downloaded. Running the same exam again before expiry reuses the cache without extending its lifetime. At 10 days or later, the next run downloads fresh questions from the original site. Expired checkpoints are also ignored. Use `--refresh` to download again at any time.
 
@@ -137,15 +175,15 @@ It works when the exam code is available in the public catalog. Exam availabilit
 
 ### Does the PDF include answers and explanations?
 
-Yes, when they are available in the source. The app refuses to create an incomplete PDF when a question is missing its text or answer.
+Yes, when they are available in the source. A full PDF is refused when a question is missing its text or answer. A partial PDF leaves those questions out and lists their numbers in the terminal.
 
 ### Can an interrupted download continue?
 
-Yes. Run the same exam code again and it resumes from the saved checkpoint.
+Yes. Run the same exam code again and press Enter to continue. Saved progress lasts 10 days.
 
-### Where is the PDF saved?
+### Where are my files saved?
 
-The finished file is saved as `output/<EXAM-CODE>/<EXAM-CODE>.pdf`.
+In `output/<EXAM-CODE>/`, as `<EXAM-CODE>.pdf`, `.html`, and `.json`. The names end in `-partial` when some questions are missing.
 
 ### How do I report a problem or request an exam?
 

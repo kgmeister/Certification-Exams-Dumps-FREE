@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { buildHtml, parseArgs, renderPdf, validateExamCode } from "./app.mjs";
+import { buildHtml, describeSaved, embedImages, parseArgs, renderPdf, validateExamCode } from "./app.mjs";
 import {
   completeCachedExam,
   createFetcher,
+  createStopper,
   deriveAnswers,
   extractExamCatalog,
   extractFlightStream,
@@ -25,7 +26,15 @@ assert.deepEqual(parseArgs(["AIF-C01", "--provider", "amazon", "--refresh"]), {
   code: "AIF-C01",
   provider: "amazon",
   refresh: true,
+  action: null,
+  yes: false,
 });
+assert.equal(parseArgs(["AZ-305", "--save-now"]).action, "save");
+assert.equal(parseArgs(["AZ-305", "--clear", "-y"]).yes, true);
+assert.throws(() => parseArgs(["--clear"]), /Add an exam code/);
+assert.throws(() => parseArgs(["AZ-305", "--clear-all"]), /every exam/);
+assert.throws(() => parseArgs(["--list", "--clear-all"]), /only one/);
+assert.throws(() => parseArgs(["AZ-305", "--save-now", "--refresh"]), /cannot be combined/);
 assert.throws(() => parseArgs(["AIF-C01", "--provider"]), /requires a provider slug/);
 const sourceHost = new URL(SOURCE_ORIGIN).hostname;
 assert.equal(isAllowedHost(sourceHost), true);
@@ -233,6 +242,107 @@ try {
   await rm(cacheDirectory, { recursive: true, force: true });
 }
 
+// Early stop, dead pages, and dead images must still produce a usable partial result.
+const partialDirectory = await mkdtemp(path.join(os.tmpdir(), "exam-partial-test-"));
+const partialCheckpoint = path.join(partialDirectory, "checkpoint.json");
+process.env.EXAM_PREVIEW_FILE = partialCheckpoint;
+const image = (name) => `![d](${SOURCE_ORIGIN}/images/${name}.png)`;
+const writePartialCheckpoint = () => writeFile(partialCheckpoint, JSON.stringify({
+  _exam: { provider: "microsoft", name: "az-305" },
+  title: "AZ-305",
+  provider: "Microsoft",
+  pages: 1,
+  questionCount: 5,
+  scrapedAt: new Date().toISOString(),
+  questions: [1, 2].map((number) => ({
+    id: `p${number}`, number, sourcePath: `/q/${number}`,
+    definition: { stemRaw: `Q ${image(number === 1 ? "good" : "dead")}`, answers: ["A"] }, answers: ["A"],
+  })),
+  _checkpoint: { completedPages: [1], nextDetailRoute: 3 },
+}), "utf8");
+const partialRequests = [];
+let onRequest = () => {};
+globalThis.fetch = async (url, { signal } = {}) => {
+  const target = String(url);
+  partialRequests.push(target);
+  onRequest(target);
+  signal?.throwIfAborted();
+  if (target.endsWith("/good.png")) return new Response("png", { headers: { "content-type": "image/png" } });
+  return new Response(null, { status: 404 });
+};
+try {
+  const options = { exam: "AZ-305", outputDir: partialDirectory, requestDelayMs: 0 };
+
+  await writePartialCheckpoint();
+  const exhausted = await scrape(options);
+  assert.equal(partialRequests.filter((url) => url.includes("/q/")).length, 25);
+  assert.equal(exhausted.questions.length, 2);
+  assert.equal(exhausted.declaredQuestionCount, 5);
+  assert.equal(exhausted.missingImages, 1, "a dead image must not block the export");
+  assert.match(exhausted.questions[0].definition.stemRaw, /assets\/q001-[0-9a-f]{10}\.png/);
+  assert.equal(completeCachedExam(exhausted, "AZ-305", null), false, "a partial result must resume, not count as complete");
+  assert.equal(JSON.parse(await readFile(partialCheckpoint, "utf8")).questions.length, 2);
+
+  await writePartialCheckpoint();
+  partialRequests.length = 0;
+  const stopper = createStopper();
+  onRequest = (url) => { if (url.endsWith("/q/4")) stopper.request(); };
+  const stopped = await scrape({ ...options, stopper });
+  assert.deepEqual(partialRequests.filter((url) => url.includes("/q/")).map((url) => url.split("/").at(-1)), ["3", "4"]);
+  assert.equal(stopped.questions.length, 2);
+  assert.equal(stopped.imageCount, 1, "stopping the questions must not skip the images");
+  assert.equal(JSON.parse(await readFile(partialCheckpoint, "utf8"))._checkpoint.nextDetailRoute, 4, "the interrupted page is retried next time");
+
+  // Pausing keeps the checkpoint and makes nothing.
+  await rm(path.join(partialDirectory, "questions.json"), { force: true });
+  await writePartialCheckpoint();
+  const pauser = createStopper();
+  onRequest = (url) => { if (url.endsWith("/q/3")) pauser.request("pause"); };
+  assert.equal(await scrape({ ...options, stopper: pauser }), null);
+  await assert.rejects(stat(path.join(partialDirectory, "questions.json")), /ENOENT/);
+  assert.deepEqual(
+    (({ state, fetched, total }) => ({ state, fetched, total }))(await describeSaved(partialDirectory)),
+    { state: "progress", fetched: 2, total: 5 },
+  );
+
+  // Saving from an earlier run must not look for more questions.
+  onRequest = () => {};
+  partialRequests.length = 0;
+  assert.equal((await scrape({ ...options, savedOnly: true })).questions.length, 2);
+  assert.equal(partialRequests.some((url) => url.includes("/q/")), false);
+  assert.equal((await describeSaved(partialDirectory)).state, "progress");
+  await assert.rejects(scrape({ ...options, exam: "AZ-104", savedOnly: true }), /no saved progress/);
+
+  // A resumed run goes back to missing numbers it already passed, then stops.
+  const passed = JSON.parse(await readFile(partialCheckpoint, "utf8"));
+  passed._checkpoint.nextDetailRoute = 40;
+  await writeFile(partialCheckpoint, JSON.stringify(passed), "utf8");
+  partialRequests.length = 0;
+  await scrape({ ...options, skipImages: true });
+  assert.deepEqual(partialRequests.map((url) => url.split("/").at(-1)), ["3", "4", "5"]);
+
+  // An unreachable source must not block saving, or be retried for every image.
+  await rm(path.join(partialDirectory, "assets"), { recursive: true, force: true });
+  onRequest = () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }); };
+  partialRequests.length = 0;
+  assert.equal((await scrape({ ...options, savedOnly: true })).missingImages, 2);
+  assert.equal(new Set(partialRequests).size, 1);
+
+  // A stop must cut a long wait short.
+  await writePartialCheckpoint();
+  const slowStopper = createStopper();
+  onRequest = (url) => { if (url.endsWith("/q/3")) setTimeout(() => slowStopper.request(), 50); };
+  const began = Date.now();
+  await scrape({ ...options, requestDelayMs: 5_000, skipImages: true, stopper: slowStopper });
+  assert.ok(Date.now() - began < 2_000, "a stop must interrupt the pacing delay");
+} finally {
+  globalThis.fetch = originalFetch;
+  if (previousPreviewFile === undefined) delete process.env.EXAM_PREVIEW_FILE;
+  else process.env.EXAM_PREVIEW_FILE = previousPreviewFile;
+  await rm(partialDirectory, { recursive: true, force: true });
+}
+assert.match(buildHtml({ declaredQuestionCount: 5, questions: [] }, "X"), /0 of 5<\/strong>/);
+
 const html = buildHtml({
   title: "Sample & Exam",
   provider: "Example",
@@ -252,6 +362,14 @@ const html = buildHtml({
 }, "SAMPLE-1");
 
 assert.match(html, /Sample &amp; Exam/);
+const embedDirectory = await mkdtemp(path.join(os.tmpdir(), "exam-embed-test-"));
+try {
+  await mkdir(path.join(embedDirectory, "assets"));
+  await writeFile(path.join(embedDirectory, "assets", "q001-1.png"), "png");
+  assert.match(await embedImages(html, embedDirectory), /<img src="data:image\/png;base64,cG5n"/);
+} finally {
+  await rm(embedDirectory, { recursive: true, force: true });
+}
 assert.match(html, /Certification Exam Questions/);
 assert.doesNotMatch(html, /Exam study guide|EXAM PDF MAKER|Questions\s+-&gt;\s+Answers/);
 assert.match(html, /What is &lt;safe&gt;\?/);

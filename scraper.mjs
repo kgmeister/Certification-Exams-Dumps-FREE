@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -9,6 +10,7 @@ const ORIGIN = SOURCE_ORIGIN;
 const DIRECTORY_URL = `${ORIGIN}/exams`;
 const DEFAULT_EXAM = "AI-103";
 const DEFAULT_REQUEST_DELAY_MS = 1_500;
+const MAX_CONSECUTIVE_MISSES = 25;
 const QUESTION_CACHE_TTL_MS = 10 * 24 * 60 * 60 * 1_000;
 const USER_AGENT = "Mozilla/5.0 (compatible; Exam PDF Maker/1.0; personal study use)";
 const ORIGIN_HOST = new URL(ORIGIN).hostname;
@@ -31,7 +33,45 @@ export function isConnectionFailure(error) {
   ].includes(code) || /connect.*(?:timed? ?out|reset|refused)|fetch failed/i.test(error?.cause?.message ?? error?.message ?? "");
 }
 
-const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+const sleep = (milliseconds, signal) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve();
+  const finish = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", finish);
+    resolve();
+  };
+  const timer = setTimeout(finish, milliseconds);
+  signal?.addEventListener("abort", finish, { once: true });
+});
+
+class StopRequested extends Error {}
+
+// Lets the person end the current phase early. reset() arms it again for the next phase.
+// Modes: "stop" keeps what was fetched and finishes, "pause" saves the checkpoint and exits,
+// "saved" goes straight to finishing with what an earlier run already fetched.
+export function createStopper() {
+  let controller = new AbortController();
+  let mode = null;
+  return {
+    get mode() { return mode; },
+    get signal() { return controller.signal; },
+    get requested() { return controller.signal.aborted; },
+    request(nextMode = "stop") {
+      if (mode !== "pause") mode = nextMode;
+      controller.abort();
+    },
+    reset() {
+      mode = null;
+      controller = new AbortController();
+    },
+  };
+}
+
+// A dead page fails the same way every time, so it is skipped. Connection and rate-limit
+// failures are not dead pages and still stop the run.
+function isDeadPage(error) {
+  return /HTTP (?:404|410|5\d\d)\b|Failed to parse a question|No Next\.js Flight data/.test(error?.message ?? "");
+}
 
 function emit(event, details = {}, stream = process.stdout) {
   stream.write(`${JSON.stringify({ event, ...details })}\n`);
@@ -43,6 +83,7 @@ function parseArguments(argv) {
     provider: null,
     refresh: false,
     skipImages: false,
+    savedOnly: false,
     outputDir: null,
     requestDelayMs: DEFAULT_REQUEST_DELAY_MS,
   };
@@ -52,6 +93,7 @@ function parseArguments(argv) {
     const argument = argv[index];
     if (argument === "--refresh") options.refresh = true;
     else if (argument === "--no-images") options.skipImages = true;
+    else if (argument === "--saved-only") options.savedOnly = true;
     else if (argument === "--exam" || argument === "--code" || argument === "-e") {
       options.exam = argv[++index];
     } else if (argument === "--provider" || argument === "-p") {
@@ -96,6 +138,7 @@ function printHelp() {
       "  -e, --exam CODE       Exam code or full source exam URL",
       "  -p, --provider SLUG   Require this provider when a code is ambiguous",
       "      --refresh         Download the exam again",
+      "      --saved-only      Finish with the questions already saved, without looking for more",
       "  -o, --output-dir DIR  Write working data under DIR",
       "      --delay-ms N      Minimum delay between requests (default: 1500)",
       "  -h, --help            Show this help",
@@ -112,13 +155,24 @@ function retryAfterMilliseconds(value) {
   return Number.isFinite(timestamp) ? Math.max(0, timestamp - Date.now()) : null;
 }
 
-export function createFetcher({ requestDelayMs = DEFAULT_REQUEST_DELAY_MS } = {}) {
+export function createFetcher({ requestDelayMs = DEFAULT_REQUEST_DELAY_MS, stopper = null } = {}) {
   let nextRequestAt = 0;
+
+  const checkStop = () => {
+    if (stopper?.requested) throw new StopRequested("Stopped early");
+  };
 
   async function waitForTurn() {
     const wait = Math.max(0, nextRequestAt - Date.now());
-    if (wait) await sleep(wait);
+    if (wait) await sleep(wait, stopper?.signal);
+    checkStop();
     nextRequestAt = Date.now() + requestDelayMs;
+  }
+
+  function requestSignal(timeoutMs) {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    // AbortSignal.any needs Node 20.3. Without it, a stop waits for the current request.
+    return stopper && AbortSignal.any ? AbortSignal.any([timeout, stopper.signal]) : timeout;
   }
 
   return async function fetchWithRetry(url, options = {}) {
@@ -139,7 +193,7 @@ export function createFetcher({ requestDelayMs = DEFAULT_REQUEST_DELAY_MS } = {}
           response = await fetch(requestTarget, {
             redirect: "manual",
             headers: { "user-agent": USER_AGENT, accept },
-            signal: AbortSignal.timeout(options.timeoutMs ?? 35_000),
+            signal: requestSignal(options.timeoutMs ?? 35_000),
           });
           if (response.status < 300 || response.status >= 400 || !response.headers.get("location")) break;
           const redirected = new URL(response.headers.get("location"), requestTarget);
@@ -158,7 +212,7 @@ export function createFetcher({ requestDelayMs = DEFAULT_REQUEST_DELAY_MS } = {}
             retryAfterMs: wait,
             limit: response.headers.get("x-ratelimit-limit"),
           });
-          await sleep(wait + 500);
+          await sleep(wait + 500, stopper?.signal);
           continue;
         }
 
@@ -166,13 +220,14 @@ export function createFetcher({ requestDelayMs = DEFAULT_REQUEST_DELAY_MS } = {}
           if (attempt === attempts) throw new Error(`HTTP ${response.status}`);
           const wait = Math.min(15_000, 700 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 250);
           emit("retry", { attempt, status: response.status, waitMs: wait });
-          await sleep(wait);
+          await sleep(wait, stopper?.signal);
           continue;
         }
 
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response;
       } catch (error) {
+        checkStop();
         lastError = error;
         const connectionFailure = isConnectionFailure(error);
         const maxAttempts = connectionFailure ? Math.min(attempts, 3) : attempts;
@@ -185,7 +240,7 @@ export function createFetcher({ requestDelayMs = DEFAULT_REQUEST_DELAY_MS } = {}
           error: error?.cause?.message ?? error.message,
           waitMs: wait,
         });
-        await sleep(wait);
+        await sleep(wait, stopper?.signal);
       }
     }
 
@@ -781,7 +836,7 @@ async function atomicWrite(filename, data, encoding) {
   }
 }
 
-async function localizeImages(questions, fetcher, outputDir) {
+async function localizeImages(questions, fetcher, outputDir, stopper) {
   const assetsDir = path.join(outputDir, "assets");
   await mkdir(assetsDir, { recursive: true });
   const replacements = new Map();
@@ -800,8 +855,16 @@ async function localizeImages(questions, fetcher, outputDir) {
   let saved = 0;
   let reused = 0;
   let skipped = 0;
+  let failed = 0;
+
+  let abandoned = false;
 
   for (const target of targets) {
+    if (stopper.mode === "pause") break;
+    if (abandoned) {
+      failed += 1;
+      continue;
+    }
     const { url } = target;
     try {
       const imageUrl = new URL(url);
@@ -812,7 +875,10 @@ async function localizeImages(questions, fetcher, outputDir) {
       }
       const imageNumberForUrl = imageNumber + 1;
       const extension = extensionFor(url, null);
-      const reusableName = `q${String(target.question).padStart(3, "0")}-${imageNumberForUrl}${extension}`;
+      // Named by URL, not position: positions shift when a later run recovers more questions,
+      // which would attach a saved diagram to the wrong question.
+      const stem = `q${String(target.question).padStart(3, "0")}-${createHash("sha1").update(url).digest("hex").slice(0, 10)}`;
+      const reusableName = `${stem}${extension}`;
       try {
         if ((await readFile(path.join(assetsDir, reusableName))).length > 0) {
           imageNumber = imageNumberForUrl;
@@ -832,14 +898,23 @@ async function localizeImages(questions, fetcher, outputDir) {
         continue;
       }
       imageNumber = imageNumberForUrl;
-      const filename = `q${String(target.question).padStart(3, "0")}-${imageNumber}${extensionFor(url, contentType)}`;
+      const filename = `${stem}${extensionFor(url, contentType)}`;
       await atomicWrite(path.join(assetsDir, filename), Buffer.from(await response.arrayBuffer()));
       replacements.set(url, `assets/${filename}`);
       saved += 1;
       emit("image_saved", { question: target.question, index: imageNumber, file: `assets/${filename}` });
+    } catch (error) {
+      if (error?.path) throw error; // A local disk problem, not a download problem.
+      failed += 1;
+      // When the source is unreachable, blocking, or rate limiting, every other image would fail slowly too.
+      if (!stopper.requested && !/HTTP (?:404|410|5\d\d)\b/.test(error?.message ?? "")) {
+        abandoned = true;
+        emit("images_abandoned", { remaining: targets.length - processed, reason: error.message });
+      }
+      emit("image_skipped", { question: target.question, reason: error.message });
     } finally {
       processed += 1;
-      emit("image_progress", { processed, total: targets.length, saved, reused, skipped });
+      emit("image_progress", { processed, total: targets.length, saved, reused, skipped, failed });
     }
   }
 
@@ -847,7 +922,7 @@ async function localizeImages(questions, fetcher, outputDir) {
     question.definition = replaceStrings(question.definition, replacements);
     question.answers = deriveAnswers(question.definition);
   }
-  return replacements.size;
+  return { imageCount: replacements.size, missingImages: failed };
 }
 
 function storedExamIdentity(cache) {
@@ -881,7 +956,7 @@ export function stripSourceMetadata(data) {
   };
 }
 
-function isCacheFresh(cache) {
+export function isCacheFresh(cache) {
   const age = Date.now() - Date.parse(cache?.scrapedAt);
   return Number.isFinite(age) && age >= 0 && age < QUESTION_CACHE_TTL_MS;
 }
@@ -889,6 +964,7 @@ function isCacheFresh(cache) {
 export function completeCachedExam(cache, requestedExam, provider) {
   if (!isCacheFresh(cache) || !Array.isArray(cache.questions) || cache.questions.length !== cache.questionCount) return false;
   if (Number(cache.declaredQuestionCount) > cache.questionCount) return false;
+  if (Number(cache.missingImages) > 0) return false;
   const numbers = new Set(cache.questions.map((question) => question.number));
   const ids = new Set(cache.questions.map((question) => question.id));
   if (numbers.size !== cache.questionCount || ids.size !== cache.questionCount) return false;
@@ -941,6 +1017,7 @@ export async function scrape(options) {
     provider: null,
     refresh: false,
     skipImages: false,
+    savedOnly: false,
     outputDir: null,
     requestDelayMs: DEFAULT_REQUEST_DELAY_MS,
     ...options,
@@ -964,7 +1041,8 @@ export async function scrape(options) {
     return portableCache;
   }
 
-  const fetcher = createFetcher({ requestDelayMs: settings.requestDelayMs });
+  const stopper = settings.stopper ?? createStopper();
+  const fetcher = createFetcher({ requestDelayMs: settings.requestDelayMs, stopper });
   const previewFile = process.env.EXAM_PREVIEW_FILE?.trim();
   const preview = settings.refresh ? null : await readJsonFile(previewFile);
   const savedPreview = isCacheFresh(preview) ? preview : null;
@@ -977,6 +1055,10 @@ export async function scrape(options) {
   );
   let exam;
 
+  if (settings.savedOnly) {
+    if (!canResume) throw new Error(`There is no saved progress for ${requestedName}`);
+    stopper.request("saved");
+  }
   if (canResume) {
     exam = {
       provider: savedIdentity.provider,
@@ -1061,6 +1143,7 @@ export async function scrape(options) {
   };
 
   for (let page = 1; page <= pageCount; page += 1) {
+    if (stopper.requested) break;
     if (completedPages.has(page)) continue;
     const url = `${examBase}/${page}`;
     let html;
@@ -1069,9 +1152,14 @@ export async function scrape(options) {
       html = firstHtml;
       finalUrl = firstResponse.url;
     } else {
-      const response = await fetcher(url);
-      html = await response.text();
-      finalUrl = response.url;
+      try {
+        const response = await fetcher(url);
+        html = await response.text();
+        finalUrl = response.url;
+      } catch (error) {
+        if (stopper.requested) break;
+        throw error;
+      }
     }
     const parsed = parseQuestions(html, finalUrl);
     allQuestions.push(...parsed);
@@ -1098,13 +1186,27 @@ export async function scrape(options) {
   }
   let fetched = uniqueQuestions(allQuestions).length;
   const missing = Math.max(0, questionCount - fetched);
-  if (missing) emit("detail_fallback_started", { missing, fetched });
+  if (missing && !stopper.requested) emit("detail_fallback_started", { missing, fetched });
   let recovered = 0;
   let consecutiveMisses = 0;
 
-  while (fetched < questionCount && consecutiveMisses < 25) {
-    const routeNumber = nextDetailRoute;
-    nextDetailRoute += 1;
+  // Detail routes are question numbers. The walk below only moves forward, so a resumed run
+  // first goes back to the numbers an earlier run tried and did not get.
+  const savedNumbers = new Set(allQuestions.map((question) => question.number));
+  const retryRoutes = [];
+  for (let route = 1; resumed && route < nextDetailRoute && route <= questionCount; route += 1) {
+    if (!savedNumbers.has(route)) retryRoutes.push(route);
+  }
+  // An earlier run that already searched well past the last question has nothing ahead of it.
+  const walkForward = !resumed || nextDetailRoute <= questionCount + MAX_CONSECUTIVE_MISSES;
+
+  while (
+    !stopper.requested && fetched < questionCount
+    && (retryRoutes.length || (walkForward && consecutiveMisses < MAX_CONSECUTIVE_MISSES))
+  ) {
+    const retrying = retryRoutes.length > 0;
+    const routeNumber = retrying ? retryRoutes.shift() : nextDetailRoute;
+    if (!retrying) nextDetailRoute += 1;
     try {
       const response = await fetcher(`${examBase}/q/${routeNumber}`);
       const html = await response.text();
@@ -1118,7 +1220,7 @@ export async function scrape(options) {
       if (fetched > before) {
         recovered += fetched - before;
         consecutiveMisses = 0;
-      } else {
+      } else if (!retrying) {
         consecutiveMisses += 1;
       }
       if (fetched > before) {
@@ -1130,27 +1232,60 @@ export async function scrape(options) {
         });
       }
     } catch (error) {
-      if (!/HTTP 404\b/.test(error?.message ?? "")) throw error;
-      consecutiveMisses += 1;
-      emit("detail_skipped", { route: routeNumber, reason: "HTTP 404" });
+      if (stopper.requested) {
+        if (!retrying) nextDetailRoute = routeNumber;
+        break;
+      }
+      if (!isDeadPage(error)) throw error;
+      if (!retrying) consecutiveMisses += 1;
+      emit("detail_skipped", {
+        route: routeNumber,
+        ...(retrying ? { retriesLeft: retryRoutes.length } : {}),
+        reason: error.message,
+        misses: consecutiveMisses,
+        maxMisses: MAX_CONSECUTIVE_MISSES,
+      });
     }
     await writePreview();
   }
 
   const questions = uniqueQuestions(allQuestions);
-  if (!questions.length) throw new Error("The source did not return any questions");
-  if (questions.length < questionCount) {
-    throw new Error(`Expected ${questionCount} questions but fetched ${questions.length}; checkpoint saved`);
+  const pausedResult = async () => {
+    await writePreview();
+    emit("paused", { fetched: questions.length, questionCount });
+    return null;
+  };
+  if (stopper.mode === "pause") return pausedResult();
+  if (!questions.length) {
+    throw new Error(stopper.requested
+      ? "Stopped before any questions were fetched, so there is nothing to save yet"
+      : "The source did not return any questions");
+  }
+  const partial = questions.length < questionCount;
+  if (partial) {
+    await writePreview();
+    emit("partial", {
+      fetched: questions.length,
+      questionCount,
+      reason: { stop: "stopped", saved: "saved" }[stopper.mode] ?? "exhausted",
+    });
   }
 
+  stopper.reset();
   if (settings.skipImages) emit("images_started", { total: 0 });
-  const imageCount = settings.skipImages ? 0 : await localizeImages(questions, fetcher, outputDir);
+  const { imageCount, missingImages } = settings.skipImages
+    ? { imageCount: 0, missingImages: 0 }
+    : await localizeImages(questions, fetcher, outputDir, stopper);
+  if (stopper.mode === "pause") return pausedResult();
   const output = stripSourceMetadata({
     title,
     provider: decodeHtmlEntities(exam.providerDisplayName ?? exam.provider),
     _exam: { provider: exam.provider, name: exam.name },
     pages: pageCount,
     questionCount: questions.length,
+    // Either field marks the result as incomplete, so the next run resumes instead of reusing it.
+    ...(partial ? { declaredQuestionCount: questionCount } : {}),
+    ...(missingImages ? { missingImages } : {}),
     imageCount,
     scrapedAt: new Date().toISOString(),
     questions,
@@ -1181,7 +1316,20 @@ async function main() {
     printHelp();
     return;
   }
-  await scrape(options);
+  const stopper = createStopper();
+  process.on("message", (message) => {
+    if (message === "stop" || message === "pause") stopper.request(message);
+  });
+  try {
+    await scrape({ ...options, stopper });
+  } catch (error) {
+    // Pausing during a request surfaces as an aborted request. The checkpoint is already on disk.
+    if (stopper.mode !== "pause") throw error;
+    emit("paused");
+  } finally {
+    // An open channel to the app would keep this process alive.
+    if (process.connected) process.disconnect();
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
