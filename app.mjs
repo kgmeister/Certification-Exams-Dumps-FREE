@@ -155,8 +155,9 @@ function printKeys() {
 function printInstructions() {
   line(`  ${cyan("HOW TO USE")}`);
   line("  1. Type an exam code (example: AZ-305) and press Enter.");
-  line("  2. Wait while the questions download. Progress is saved as it goes.");
-  line("  3. Open your PDF, HTML or JSON from the output folder.");
+  line("  2. Pick the files you want: PDF, HTML, JSON, or all three.");
+  line("  3. Wait while the questions download. Progress is saved as it goes.");
+  line("  4. Open your files from the output folder.");
   line();
   line(`  ${cyan("WHILE IT DOWNLOADS")}   press the key, no Enter needed`);
   line(`     ${yellow("S")}  Save     stop and make your files from what you have so far`);
@@ -180,6 +181,7 @@ function printHelp() {
   line("     start.bat AZ-305 --clear         Delete saved progress for this exam");
   line("     start.bat --clear-all            Delete saved progress for every exam");
   line("     start.bat --list                 List saved progress");
+  line("     --format pdf,json, -f            Pick the files to make (default: all three)");
   line("     --provider SLUG, -p              Pick the provider when a code matches more than one");
   line("     --yes, -y                        Delete without asking");
   line();
@@ -188,6 +190,26 @@ function printHelp() {
   line("     output\\EXAM-CODE\\EXAM-CODE-partial.pdf .html .json   saved early, or some are missing");
   line("     Deleting progress never deletes these files.");
   line();
+}
+
+const FORMATS = ["pdf", "html", "json"];
+const formatNames = (formats) => {
+  const names = formats.map((format) => format.toUpperCase());
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
+};
+
+// Accepts numbers or names in any mix: "1", "1 3", "13", "pdf,json", "all". Null when unclear.
+export function parseFormats(value) {
+  const text = String(value ?? "").trim().toLowerCase();
+  const parts = /^\d+$/.test(text) ? [...text] : text.split(/[\s,+]+/).filter(Boolean);
+  const chosen = new Set();
+  for (const part of parts) {
+    if (part === "all" || part === "4") FORMATS.forEach((format) => chosen.add(format));
+    else if (FORMATS.includes(part)) chosen.add(part);
+    else if (/^[1-3]$/.test(part)) chosen.add(FORMATS[Number(part) - 1]);
+    else return null;
+  }
+  return chosen.size ? FORMATS.filter((format) => chosen.has(format)) : null;
 }
 
 export function validateExamCode(value) {
@@ -206,11 +228,16 @@ export function parseArgs(argv) {
   let refresh = false;
   let action = null;
   let yes = false;
+  let formats = null;
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
     if (value === "--refresh") refresh = true;
     else if (value === "--yes" || value === "-y") yes = true;
     else if (value === "--provider" || value === "-p") provider = argv[++index];
+    else if (value === "--format" || value === "-f") {
+      formats = parseFormats(argv[++index]);
+      if (!formats) throw new Error("--format takes pdf, html, json, or all. For more than one, use commas: --format pdf,json");
+    }
     else if (Object.hasOwn(actions, value)) {
       if (action && action !== actions[value]) throw new Error("Use only one of --save-now, --list, --clear, and --clear-all.");
       action = actions[value];
@@ -226,7 +253,7 @@ export function parseArgs(argv) {
   }
   if (action === "clear-all" && code) throw new Error("--clear-all deletes every exam. To delete one, use --clear with its code.");
   if (action && refresh) throw new Error("--refresh cannot be combined with that option.");
-  return { code, provider: provider?.toLowerCase() ?? null, refresh, action, yes };
+  return { code, provider: provider?.toLowerCase() ?? null, refresh, action, yes, formats };
 }
 
 // Resolves to null when input ends without an answer.
@@ -378,6 +405,31 @@ async function chooseForSaved(code, cacheKey) {
   }
 }
 
+// Resolves to the chosen formats, or null to go back.
+async function chooseFormats() {
+  line();
+  line(`  ${cyan("WHICH FILES DO YOU WANT?")}`);
+  line(`     ${yellow("1")}      PDF    Best for reading and printing`);
+  line(`     ${yellow("2")}      HTML   Opens in your browser`);
+  line(`     ${yellow("3")}      JSON   Raw data, for use in other apps`);
+  line(`     ${yellow("Enter")}  All three`);
+  line(`     ${yellow("B")}      Back`);
+  line();
+  line("  For more than one, type the numbers together. Example: 1 3 gives PDF and JSON.");
+  for (;;) {
+    const answer = await ask("  Your choice: ");
+    if (answer === null) return null;
+    line();
+    if (/^b$/i.test(answer)) return null;
+    const formats = answer ? parseFormats(answer) : FORMATS;
+    if (formats) {
+      line(`  ${green("OK")}   You'll get: ${formatNames(formats)}`);
+      return formats;
+    }
+    line(`  "${answer}" isn't one of the choices. Type 1, 2, or 3, or just press Enter for all three.`);
+  }
+}
+
 // Resolves to null when the person quits.
 async function chooseExam(args) {
   for (;;) {
@@ -407,9 +459,10 @@ async function chooseExam(args) {
         line();
         continue;
       }
-      if (args.refresh) return { code, refresh: true };
-      const choice = await chooseForSaved(code, cacheKeyFor(code, args.provider));
-      if (choice) return { code, ...choice };
+      const choice = args.refresh ? { refresh: true } : await chooseForSaved(code, cacheKeyFor(code, args.provider));
+      const formats = choice && (args.formats ?? await chooseFormats());
+      if (formats) return { code, ...choice, formats };
+      line();
     }
   }
 }
@@ -918,7 +971,7 @@ function safeFilename(value) {
 }
 
 // JSON and HTML are written first, so they survive a PDF failure.
-async function writeFiles(data, code, cacheDir) {
+async function writeFiles(data, code, cacheDir, formats) {
   const incomplete = data.questions.filter((question) => !question.answers?.length || !cleanProse(question.definition?.stemRaw));
   const partial = Number(data.declaredQuestionCount) > data.questions.length;
   if (partial && incomplete.length) {
@@ -926,31 +979,35 @@ async function writeFiles(data, code, cacheDir) {
     line(`  ${yellow("WARN")} Left out ${incomplete.length} with no text or answer: ${incomplete.map((question) => question.number).join(", ")}`);
     if (!data.questions.length) throw new Error("None of the fetched questions has both text and an answer.");
   } else if (incomplete.length) {
-    throw new Error(`Refusing an incomplete PDF: ${incomplete.length} question${incomplete.length === 1 ? " is" : "s are"} missing text or answers.`);
+    throw new Error(`Refusing to make incomplete files: ${incomplete.length} question${incomplete.length === 1 ? " is" : "s are"} missing text or answers.`);
   }
 
-  spin(`${phase(3, "Files")} Writing the HTML and JSON...`);
+  spin(`${phase(3, "Files")} Writing your files...`);
   const outputDir = path.join(OUTPUT_ROOT, code);
   const base = path.join(outputDir, `${safeFilename(code)}${partial ? "-partial" : ""}`);
   await mkdir(outputDir, { recursive: true });
-  const assets = collectImages(data.questions.map((question) => question.definition));
+  // Only the JSON points at separate image files. The PDF and HTML have them built in.
+  const assets = formats.includes("json") ? collectImages(data.questions.map((question) => question.definition)) : [];
   if (assets.length) await mkdir(path.join(outputDir, "assets"), { recursive: true });
   for (const asset of assets) {
     await copyFile(path.join(cacheDir, asset), path.join(outputDir, asset)).catch(() => {});
   }
-  await writeFile(`${base}.json`, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  if (formats.includes("json")) await writeFile(`${base}.json`, `${JSON.stringify(data, null, 2)}\n`, "utf8");
   const html = buildHtml(data, code);
-  await writeFile(`${base}.html`, await embedImages(html, cacheDir), "utf8");
+  if (formats.includes("html")) await writeFile(`${base}.html`, await embedImages(html, cacheDir), "utf8");
 
-  spin(`${phase(3, "Files")} Formatting the A4 PDF...`);
-  const printPath = path.join(cacheDir, ".print.html");
-  await writeFile(printPath, html, "utf8");
-  try {
-    await renderPdf(printPath, `${base}.pdf`);
-  } catch (error) {
-    throw new Error(`The PDF could not be made: ${error.message}\n        If it is open in another program, close it and try again.\n        The HTML and JSON are ready: ${base}.html`);
-  } finally {
-    await rm(printPath, { force: true });
+  if (formats.includes("pdf")) {
+    spin(`${phase(3, "Files")} Formatting the A4 PDF...`);
+    const printPath = path.join(cacheDir, ".print.html");
+    await writeFile(printPath, html, "utf8");
+    try {
+      await renderPdf(printPath, `${base}.pdf`);
+    } catch (error) {
+      const ready = formats.filter((format) => format !== "pdf");
+      throw new Error(`The PDF could not be made: ${error.message}\n        If it is open in another program, close it and try again.${ready.length ? `\n        Already saved in ${outputDir}: ${formatNames(ready)}` : ""}`);
+    } finally {
+      await rm(printPath, { force: true });
+    }
   }
   // An incomplete run keeps its checkpoint so the next run can pick up what is missing.
   if (!partial && !data.missingImages) await rm(path.join(cacheDir, "checkpoint.json"), { force: true });
@@ -982,7 +1039,8 @@ async function chooseAfterError(saved) {
   }
 }
 
-async function runExam(code, { provider, refresh = false, savedOnly = false }) {
+async function runExam(code, { provider, refresh = false, savedOnly = false, formats }) {
+  formats ??= FORMATS;
   const startedAt = Date.now();
   const cacheKey = cacheKeyFor(code, provider);
   const cacheDir = path.join(CACHE_ROOT, cacheKey);
@@ -1035,14 +1093,14 @@ async function runExam(code, { provider, refresh = false, savedOnly = false }) {
   }
 
   const { data } = result;
-  const { partial, base } = await writeFiles(data, code, cacheDir);
-  line(`  ${green("OK")}   ${phase(3, "Files")} PDF, HTML and JSON saved`);
+  const { partial, base } = await writeFiles(data, code, cacheDir, formats);
+  line(`  ${green("OK")}   ${phase(3, "Files")} ${formatNames(formats)} saved`);
   if (data.missingImages) line(`  ${yellow("WARN")} ${plural(data.missingImages, "image")} could not be included. Run ${code} again to retry.`);
   line(`  ${green("DONE")} ${data.questions.length}${partial ? ` of ${data.declaredQuestionCount}` : ""} questions | ${duration(Date.now() - startedAt)}`);
   line();
-  for (const extension of ["pdf", "html", "json"]) line(`  ${extension.toUpperCase().padEnd(5)} ${cyan(`${base}.${extension}`)}`);
+  for (const extension of formats) line(`  ${extension.toUpperCase().padEnd(5)} ${cyan(`${base}.${extension}`)}`);
   line();
-  line("  Your files are ready. Open one and start studying.");
+  line(`  ${formats.length > 1 ? "Your files are ready. Open one" : "Your file is ready. Open it"} and start studying.`);
   if (partial) line(`  To look for the missing questions later, run start.bat and enter ${code} again.`);
 }
 
@@ -1063,7 +1121,7 @@ async function main() {
     line("  Goodbye.");
     return;
   }
-  await runExam(choice.code, { provider: args.provider, refresh: choice.refresh, savedOnly: choice.savedOnly });
+  await runExam(choice.code, { provider: args.provider, refresh: choice.refresh, savedOnly: choice.savedOnly, formats: choice.formats });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

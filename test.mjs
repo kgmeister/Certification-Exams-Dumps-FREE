@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { buildHtml, describeSaved, embedImages, parseArgs, renderPdf, validateExamCode } from "./app.mjs";
+import { buildHtml, describeSaved, embedImages, parseArgs, parseFormats, renderPdf, validateExamCode } from "./app.mjs";
 import {
   completeCachedExam,
   createFetcher,
@@ -28,7 +28,14 @@ assert.deepEqual(parseArgs(["AIF-C01", "--provider", "amazon", "--refresh"]), {
   refresh: true,
   action: null,
   yes: false,
+  formats: null,
 });
+for (const [input, expected] of [
+  ["1", ["pdf"]], ["3 1", ["pdf", "json"]], ["23", ["html", "json"]], ["1,1", ["pdf"]],
+  ["PDF, json", ["pdf", "json"]], ["all", ["pdf", "html", "json"]], ["", null], ["5", null], ["1 x", null],
+]) assert.deepEqual(parseFormats(input), expected, `format choice "${input}"`);
+assert.deepEqual(parseArgs(["AZ-305", "-f", "html"]).formats, ["html"]);
+assert.throws(() => parseArgs(["AZ-305", "--format", "docx"]), /--format takes/);
 assert.equal(parseArgs(["AZ-305", "--save-now"]).action, "save");
 assert.equal(parseArgs(["AZ-305", "--clear", "-y"]).yes, true);
 assert.throws(() => parseArgs(["--clear"]), /Add an exam code/);

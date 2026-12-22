@@ -21,7 +21,7 @@ If this project saves you time, [give it a star](https://github.com/swarnava-dut
 - Creates a print-ready PDF with questions, answer choices, correct answers, explanations, topics, and available images
 - Keeps each question and its answer together where possible
 - Resumes interrupted downloads instead of starting over
-- Saves a PDF, a self-contained HTML page, and a JSON file
+- Saves a PDF, a self-contained HTML page, a JSON file, or any mix of them
 - Lets you save early, pause, or cancel with one key while it downloads
 - Shows every option on screen, so there is nothing to memorize
 - Reuses completed downloads for up to 10 days, then fetches fresh questions from the source
@@ -41,7 +41,16 @@ cd Certification-Exams-Dumps-FREE
 .\start.bat
 ```
 
-Enter an exam code when prompted. Your files will be saved to:
+Enter an exam code when prompted, then pick which files you want:
+
+| Choice | File |
+| --- | --- |
+| `1` | PDF, best for reading and printing |
+| `2` | HTML, opens in your browser |
+| `3` | JSON, raw data for use in other apps |
+| `Enter` | All three |
+
+For more than one, type the numbers together. For example, `1 3` gives you the PDF and JSON. The files you pick are saved to:
 
 ```text
 output/<EXAM-CODE>/<EXAM-CODE>.pdf
@@ -87,6 +96,7 @@ Show the available options:
 | `--clear` | Delete saved progress for this exam |
 | `--clear-all` | Delete saved progress for every exam |
 | `--list` | List saved progress |
+| `--format LIST` or `-f LIST` | Pick the files to make, such as `--format pdf,json`. The default is all three |
 | `--provider SLUG` or `-p SLUG` | Select a provider when a code is ambiguous |
 | `--yes` or `-y` | Delete without asking |
 | `--help` or `-h` | Show command help |
@@ -145,9 +155,9 @@ node app.mjs AZ-900
 2. Downloads the available question pages and images at a controlled rate.
 3. Saves progress under `.cache/` so an interrupted run can continue.
 4. Checks that every question has text and an answer before creating the PDF.
-5. Writes the HTML and JSON, then uses Edge or Chrome in headless mode to render the A4 PDF.
+5. Writes the files you picked, using Edge or Chrome in headless mode to render the A4 PDF.
 
-Only the finished PDF, HTML, JSON, and the images the JSON refers to are placed under `output/`. Working files stay under `.cache/`, and both directories are ignored by Git.
+Only the files you picked, plus the images the JSON refers to, are placed under `output/`. Working files stay under `.cache/`, and both directories are ignored by Git.
 
 Cached questions expire 10 days after they were downloaded. Running the same exam again before expiry reuses the cache without extending its lifetime. At 10 days or later, the next run downloads fresh questions from the original site. Expired checkpoints are also ignored. Use `--refresh` to download again at any time.
 
@@ -183,7 +193,7 @@ Yes. Run the same exam code again and press Enter to continue. Saved progress la
 
 ### Where are my files saved?
 
-In `output/<EXAM-CODE>/`, as `<EXAM-CODE>.pdf`, `.html`, and `.json`. The names end in `-partial` when some questions are missing.
+In `output/<EXAM-CODE>/`, as `<EXAM-CODE>.pdf`, `.html`, or `.json`, depending on what you picked. To get another format later, enter the same code again and pick it. The names end in `-partial` when some questions are missing.
 
 ### How do I report a problem or request an exam?
 
